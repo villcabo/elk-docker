@@ -1,0 +1,61 @@
+# =============================================================================
+# Elasticsearch — Shared cluster configuration
+# Node-specific settings (node.name, discovery.seed_hosts, network.publish_host,
+# node.roles) are injected via environment variables in the Swarm stack.
+# ES supports ${VAR_NAME} substitution in this file.
+# =============================================================================
+
+# ── Paths ────────────────────────────────────────────────────────────────────
+path.data: /usr/share/elasticsearch/data
+path.logs: /usr/share/elasticsearch/logs
+
+# ── Network ──────────────────────────────────────────────────────────────────
+http.port: 9200
+transport.port: 9300
+
+# ── Cluster ──────────────────────────────────────────────────────────────────
+# Prevents split-brain: minimum 2 masters needed for quorum in a 3-node cluster
+gateway.expected_data_nodes: 3
+
+# ── Security ─────────────────────────────────────────────────────────────────
+# xpack.security.enabled, transport SSL, and HTTP SSL are set via env vars
+# in the stack to allow per-node overrides if needed.
+
+# ── OIDC Realm — Keycloak Integration ────────────────────────────────────────
+# The OIDC realm makes Elasticsearch the OIDC relying party.
+# Kibana delegates authentication to ES, which talks to Keycloak.
+# Variables (${...}) are substituted from the service environment.
+xpack.security.authc.realms:
+  native:
+    native1:
+      order: 0
+  file:
+    file1:
+      order: 1
+  oidc:
+    oidc1:
+      order: 2
+      # Relying Party (Kibana) client registered in Keycloak
+      rp.client_id: "kibana"
+      rp.response_type: "code"
+      rp.redirect_uri: "${KIBANA_PUBLIC_URL}/api/security/oidc/callback"
+      rp.post_logout_redirect_uri: "${KIBANA_PUBLIC_URL}/logged_out"
+      # OpenID Provider (Keycloak) endpoints
+      op.issuer: "${KEYCLOAK_REALM_URL}"
+      op.authorization_endpoint: "${KEYCLOAK_REALM_URL}/protocol/openid-connect/auth"
+      op.token_endpoint: "${KEYCLOAK_REALM_URL}/protocol/openid-connect/token"
+      op.userinfo_endpoint: "${KEYCLOAK_REALM_URL}/protocol/openid-connect/userinfo"
+      op.jwkset_path: "${KEYCLOAK_REALM_URL}/protocol/openid-connect/certs"
+      op.endsession_endpoint: "${KEYCLOAK_REALM_URL}/protocol/openid-connect/logout"
+      # Claims mapping: Keycloak token fields → ES user attributes
+      claims.principal: sub
+      claims.groups: groups
+      claims.mail: email
+      claims.name: name
+      # rp.client_secret is set via ES keystore in the container entrypoint
+
+# ── X-Pack monitoring ────────────────────────────────────────────────────────
+xpack.monitoring.collection.enabled: true
+
+# ── Index lifecycle ───────────────────────────────────────────────────────────
+xpack.ilm.enabled: true

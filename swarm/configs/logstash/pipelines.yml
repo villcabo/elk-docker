@@ -1,0 +1,9 @@
+# =============================================================================
+# Logstash — Pipeline registry
+# Add more pipelines here as needed (one block per pipeline).
+# =============================================================================
+
+- pipeline.id: main
+  path.config: "/usr/share/logstash/pipeline/main.conf"
+  pipeline.workers: 2
+  pipeline.batch.size: 125

@@ -1,0 +1,66 @@
+# =============================================================================
+# Kibana — Production configuration with Keycloak OIDC
+# Sensitive values (encryption keys, ES password) are injected at runtime
+# via the container entrypoint reading Docker secrets into env vars:
+#   XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY
+#   XPACK_REPORTING_ENCRYPTIONKEY
+#   XPACK_SECURITY_ENCRYPTIONKEY
+#   ELASTICSEARCH_PASSWORD
+# =============================================================================
+
+# ── Server ────────────────────────────────────────────────────────────────────
+server.host: "0.0.0.0"
+server.port: 5601
+# server.publicBaseUrl is set via SERVER_PUBLICBASEURL env var in the stack
+
+# ── Elasticsearch connection ──────────────────────────────────────────────────
+# ELASTICSEARCH_HOSTS and ELASTICSEARCH_USERNAME are set via env vars.
+# ELASTICSEARCH_PASSWORD is set via env var from Docker secret at runtime.
+elasticsearch.requestTimeout: 30000
+elasticsearch.shardTimeout: 30000
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging.root.level: info
+logging.appenders:
+  console:
+    type: console
+    layout:
+      type: json  # Structured JSON logs for log aggregation
+
+# ── Authentication providers — OIDC first, basic as fallback ─────────────────
+xpack.security.authc.providers:
+  oidc.oidc1:
+    order: 0
+    realm: "oidc1"                           # Must match the realm name in elasticsearch.yml
+    description: "Log in with Keycloak"
+    hint: "Use your organisational credentials"
+    # icon: can be a URL to a custom logo
+  basic.basic1:
+    order: 1
+    description: "Log in with Elasticsearch credentials"
+    showInSelector: true                     # Visible as a fallback option
+
+# ── XSRF allowlist for OIDC callback endpoints ───────────────────────────────
+server.xsrf.allowlist:
+  - /api/security/oidc/callback
+  - /api/security/oidc/implicit
+  - /api/security/oidc/logout
+
+# ── Session ──────────────────────────────────────────────────────────────────
+xpack.security.session.idleTimeout: "1h"
+xpack.security.session.lifespan: "8h"
+
+# ── Saved objects encryption (keys injected at runtime) ──────────────────────
+# xpack.encryptedSavedObjects.encryptionKey  → XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY
+# xpack.reporting.encryptionKey              → XPACK_REPORTING_ENCRYPTIONKEY
+# xpack.security.encryptionKey               → XPACK_SECURITY_ENCRYPTIONKEY
+
+# ── Monitoring ────────────────────────────────────────────────────────────────
+xpack.monitoring.ui.container.elasticsearch.enabled: true
+xpack.monitoring.ui.container.logstash.enabled: true
+
+# ── Fleet / Elastic Agent (optional — disable if not used) ───────────────────
+xpack.fleet.enabled: true
+
+# ── Reporting ─────────────────────────────────────────────────────────────────
+xpack.reporting.kibanaServer.hostname: "0.0.0.0"

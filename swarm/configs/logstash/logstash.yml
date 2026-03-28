@@ -1,0 +1,37 @@
+# =============================================================================
+# Logstash — Production configuration
+# LOGSTASH_INTERNAL_PASSWORD is injected at runtime via Docker secret.
+# =============================================================================
+
+# ── Node ─────────────────────────────────────────────────────────────────────
+node.name: "${HOSTNAME}"
+
+# ── Paths ─────────────────────────────────────────────────────────────────────
+path.data: /usr/share/logstash/data
+path.logs: /usr/share/logstash/logs
+path.config: /usr/share/logstash/pipeline
+
+# ── Pipeline ──────────────────────────────────────────────────────────────────
+pipeline.workers: 2
+pipeline.batch.size: 125
+pipeline.batch.delay: 50
+
+# ── Queue (persistent for durability) ─────────────────────────────────────────
+queue.type: persisted
+queue.max_bytes: 1gb
+dead_letter_queue.enable: true
+
+# ── HTTP API (used for healthcheck) ──────────────────────────────────────────
+http.host: "0.0.0.0"
+http.port: 9600
+
+# ── X-Pack monitoring — ships metrics to Elasticsearch ───────────────────────
+xpack.monitoring.enabled: true
+xpack.monitoring.elasticsearch.hosts:
+  - "${ELASTICSEARCH_HOSTS}"
+xpack.monitoring.elasticsearch.username: logstash_internal
+xpack.monitoring.elasticsearch.password: "${LOGSTASH_INTERNAL_PASSWORD}"
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+log.level: info
+log.format: json

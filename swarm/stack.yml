@@ -1,0 +1,408 @@
+version: "3.8"
+
+# =============================================================================
+# ELK Stack — Docker Swarm HA Production Stack
+# Elasticsearch 3-node cluster + Kibana (2 replicas) + Logstash (2 replicas)
+# Kibana authenticates via Keycloak OIDC
+# =============================================================================
+
+networks:
+  elk_net:
+    driver: overlay
+    driver_opts:
+      encrypted: "true"  # Encrypted overlay for transport-level security
+    attachable: true
+
+volumes:
+  esdata01:
+    driver: local
+  esdata02:
+    driver: local
+  esdata03:
+    driver: local
+
+# ---------------------------------------------------------------------------
+# External secrets — created by scripts/init.sh before deploying the stack
+# ---------------------------------------------------------------------------
+secrets:
+  elastic_password:
+    external: true
+  kibana_system_password:
+    external: true
+  logstash_internal_password:
+    external: true
+  kibana_oidc_client_secret:
+    external: true
+  kibana_encryption_key:
+    external: true
+  kibana_reporting_key:
+    external: true
+  kibana_security_key:
+    external: true
+  es_transport_certs:
+    external: true
+
+# ---------------------------------------------------------------------------
+# Docker configs — config files mounted read-only inside containers
+# ---------------------------------------------------------------------------
+configs:
+  elasticsearch_yml:
+    file: ./configs/elasticsearch/elasticsearch.yml
+  kibana_yml:
+    file: ./configs/kibana/kibana.yml
+  logstash_yml:
+    file: ./configs/logstash/logstash.yml
+  logstash_pipelines_yml:
+    file: ./configs/logstash/pipelines.yml
+  logstash_main_conf:
+    file: ./configs/logstash/pipeline/main.conf
+  setup_sh:
+    file: ./scripts/setup.sh
+
+# ---------------------------------------------------------------------------
+# YAML anchors — shared settings for Elasticsearch nodes
+# ---------------------------------------------------------------------------
+x-es-env: &es-env
+  ELASTIC_PASSWORD_FILE: /run/secrets/elastic_password
+  cluster.name: ${CLUSTER_NAME:-elk-cluster}
+  cluster.initial_master_nodes: es01,es02,es03
+  bootstrap.memory_lock: "false"
+  ES_JAVA_OPTS: -Xms${ES_HEAP_SIZE:-2g} -Xmx${ES_HEAP_SIZE:-2g}
+  node.roles: master,data,ingest
+  network.host: "0.0.0.0"
+  # Transport TLS — shared PKCS12 cert (SAN: es01, es02, es03)
+  xpack.security.enabled: "true"
+  xpack.security.transport.ssl.enabled: "true"
+  xpack.security.transport.ssl.verification_mode: certificate
+  xpack.security.transport.ssl.keystore.path: /run/secrets/es_transport_certs
+  xpack.security.transport.ssl.truststore.path: /run/secrets/es_transport_certs
+  xpack.security.http.ssl.enabled: "false"  # TLS terminated at load balancer
+  # OIDC variables — used in elasticsearch.yml via ${VAR} substitution
+  KIBANA_PUBLIC_URL: ${KIBANA_PUBLIC_URL:-https://kibana.example.com}
+  KEYCLOAK_REALM_URL: ${KEYCLOAK_REALM_URL:-https://keycloak.example.com/realms/elk}
+
+x-es-deploy: &es-deploy
+  mode: replicated
+  replicas: 1
+  restart_policy:
+    condition: on-failure
+    delay: 30s
+    max_attempts: 5
+    window: 120s
+  update_config:
+    parallelism: 1
+    delay: 60s
+    failure_action: rollback
+    order: stop-first
+  rollback_config:
+    parallelism: 1
+    delay: 30s
+    order: stop-first
+  resources:
+    limits:
+      memory: ${ES_MEM_LIMIT:-4g}
+    reservations:
+      memory: ${ES_MEM_RESERVATION:-2g}
+
+# Entrypoint that populates the ES keystore from Docker secrets, then starts ES.
+# Keystore is required for: OIDC client secret, transport SSL key passwords.
+x-es-entrypoint: &es-entrypoint
+  - /bin/bash
+  - -c
+  - |
+    set -e
+    KS="/usr/share/elasticsearch/bin/elasticsearch-keystore"
+    $KS create --silent 2>/dev/null || true
+
+    # OIDC client secret (Keycloak → Kibana → ES OIDC realm)
+    cat /run/secrets/kibana_oidc_client_secret | \
+      $KS add --stdin --force \
+      xpack.security.authc.realms.oidc.oidc1.rp.client_secret
+
+    # Empty password for the shared transport PKCS12 (generated with -passout pass:)
+    echo -n "" | $KS add --stdin --force \
+      xpack.security.transport.ssl.keystore.secure_password
+    echo -n "" | $KS add --stdin --force \
+      xpack.security.transport.ssl.truststore.secure_password
+
+    exec /bin/tini -- /usr/local/bin/docker-entrypoint.sh eswrapper
+
+# ---------------------------------------------------------------------------
+# SERVICES
+# ---------------------------------------------------------------------------
+services:
+
+  # ── Elasticsearch Node 1 ────────────────────────────────────────────────
+  es01:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION:-8.15.0}
+    hostname: es01
+    entrypoint: *es-entrypoint
+    environment:
+      <<: *es-env
+      node.name: es01
+      network.publish_host: es01
+      discovery.seed_hosts: es02,es03
+    volumes:
+      - esdata01:/usr/share/elasticsearch/data
+    secrets:
+      - elastic_password
+      - kibana_oidc_client_secret
+      - es_transport_certs
+    configs:
+      - source: elasticsearch_yml
+        target: /usr/share/elasticsearch/config/elasticsearch.yml
+    networks:
+      - elk_net
+    deploy:
+      <<: *es-deploy
+      placement:
+        constraints:
+          - node.labels.elk.node == "1"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          curl -sf -u "elastic:$$(cat /run/secrets/elastic_password)" \
+            "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s" || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  # ── Elasticsearch Node 2 ────────────────────────────────────────────────
+  es02:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION:-8.15.0}
+    hostname: es02
+    entrypoint: *es-entrypoint
+    environment:
+      <<: *es-env
+      node.name: es02
+      network.publish_host: es02
+      discovery.seed_hosts: es01,es03
+    volumes:
+      - esdata02:/usr/share/elasticsearch/data
+    secrets:
+      - elastic_password
+      - kibana_oidc_client_secret
+      - es_transport_certs
+    configs:
+      - source: elasticsearch_yml
+        target: /usr/share/elasticsearch/config/elasticsearch.yml
+    networks:
+      - elk_net
+    deploy:
+      <<: *es-deploy
+      placement:
+        constraints:
+          - node.labels.elk.node == "2"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          curl -sf -u "elastic:$$(cat /run/secrets/elastic_password)" \
+            "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s" || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  # ── Elasticsearch Node 3 ────────────────────────────────────────────────
+  es03:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION:-8.15.0}
+    hostname: es03
+    entrypoint: *es-entrypoint
+    environment:
+      <<: *es-env
+      node.name: es03
+      network.publish_host: es03
+      discovery.seed_hosts: es01,es02
+    volumes:
+      - esdata03:/usr/share/elasticsearch/data
+    secrets:
+      - elastic_password
+      - kibana_oidc_client_secret
+      - es_transport_certs
+    configs:
+      - source: elasticsearch_yml
+        target: /usr/share/elasticsearch/config/elasticsearch.yml
+    networks:
+      - elk_net
+    deploy:
+      <<: *es-deploy
+      placement:
+        constraints:
+          - node.labels.elk.node == "3"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          curl -sf -u "elastic:$$(cat /run/secrets/elastic_password)" \
+            "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s" || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  # ── One-shot setup: creates ES users & OIDC role mappings ───────────────
+  setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION:-8.15.0}
+    entrypoint:
+      - /bin/bash
+      - /setup/setup.sh
+    secrets:
+      - elastic_password
+      - kibana_system_password
+      - logstash_internal_password
+    configs:
+      - source: setup_sh
+        target: /setup/setup.sh
+        mode: 0550
+    networks:
+      - elk_net
+    deploy:
+      mode: replicated
+      replicas: 1
+      restart_policy:
+        condition: none  # Run once only — setup.sh waits internally for ES health
+      placement:
+        constraints:
+          - node.role == manager
+
+  # ── Kibana — 2 replicas, OIDC via Keycloak ──────────────────────────────
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION:-8.15.0}
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        # Read secrets and export as env vars (Kibana doesn't natively support _FILE)
+        export XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=$(cat /run/secrets/kibana_encryption_key)
+        export XPACK_REPORTING_ENCRYPTIONKEY=$(cat /run/secrets/kibana_reporting_key)
+        export XPACK_SECURITY_ENCRYPTIONKEY=$(cat /run/secrets/kibana_security_key)
+        export ELASTICSEARCH_PASSWORD=$(cat /run/secrets/kibana_system_password)
+        exec /bin/tini -- /usr/local/bin/kibana-docker
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://es01:9200","http://es02:9200","http://es03:9200"]'
+      ELASTICSEARCH_USERNAME: kibana_system
+      SERVER_PUBLICBASEURL: ${KIBANA_PUBLIC_URL:-https://kibana.example.com}
+      SERVER_NAME: kibana
+    secrets:
+      - kibana_system_password
+      - kibana_encryption_key
+      - kibana_reporting_key
+      - kibana_security_key
+    configs:
+      - source: kibana_yml
+        target: /usr/share/kibana/config/kibana.yml
+    networks:
+      - elk_net
+    ports:
+      - target: 5601
+        published: 5601
+        protocol: tcp
+        mode: ingress
+    deploy:
+      mode: replicated
+      replicas: 2
+      placement:
+        preferences:
+          - spread: node.id
+      restart_policy:
+        condition: on-failure
+        delay: 20s
+        max_attempts: 5
+        window: 120s
+      update_config:
+        parallelism: 1
+        delay: 30s
+        failure_action: rollback
+        order: start-first  # Zero-downtime rolling update
+      rollback_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+      resources:
+        limits:
+          memory: ${KIBANA_MEM_LIMIT:-1g}
+        reservations:
+          memory: ${KIBANA_MEM_RESERVATION:-512m}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -sf http://localhost:5601/api/status | grep -q '"level":"available"' || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  # ── Logstash — 2 replicas ───────────────────────────────────────────────
+  logstash:
+    image: docker.elastic.co/logstash/logstash:${ELASTIC_VERSION:-8.15.0}
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        export LOGSTASH_INTERNAL_PASSWORD=$(cat /run/secrets/logstash_internal_password)
+        exec /usr/local/bin/docker-entrypoint
+    environment:
+      LS_JAVA_OPTS: -Xms${LS_HEAP_SIZE:-1g} -Xmx${LS_HEAP_SIZE:-1g}
+      ELASTICSEARCH_HOSTS: '["http://es01:9200","http://es02:9200","http://es03:9200"]'
+    secrets:
+      - logstash_internal_password
+    configs:
+      - source: logstash_yml
+        target: /usr/share/logstash/config/logstash.yml
+      - source: logstash_pipelines_yml
+        target: /usr/share/logstash/config/pipelines.yml
+      - source: logstash_main_conf
+        target: /usr/share/logstash/pipeline/main.conf
+    networks:
+      - elk_net
+    ports:
+      - target: 5044
+        published: 5044
+        protocol: tcp
+        mode: ingress
+      - target: 5000
+        published: 5000
+        protocol: tcp
+        mode: ingress
+      - target: 9600
+        published: 9600
+        protocol: tcp
+        mode: ingress
+    deploy:
+      mode: replicated
+      replicas: 2
+      placement:
+        preferences:
+          - spread: node.id
+      restart_policy:
+        condition: on-failure
+        delay: 20s
+        max_attempts: 5
+        window: 120s
+      update_config:
+        parallelism: 1
+        delay: 30s
+        failure_action: rollback
+        order: stop-first
+      rollback_config:
+        parallelism: 1
+        delay: 10s
+        order: stop-first
+      resources:
+        limits:
+          memory: ${LS_MEM_LIMIT:-2g}
+        reservations:
+          memory: ${LS_MEM_RESERVATION:-1g}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -sf http://localhost:9600/_node/stats || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
